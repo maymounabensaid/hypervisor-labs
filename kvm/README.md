@@ -466,6 +466,11 @@ virt-install --import \
 ### 10.1. Afficher virt-manager avec MobaXterm
 
 1. Ouvrez **MobaXterm** et créez une session SSH vers votre instance EC2 (**Session → SSH**, adresse IP publique de l'instance, utilisateur `ubuntu`, puis onglet **Advanced SSH settings → Use private key** pour sélectionner votre fichier `.pem`).
+
+<img src="images/mobaxterm.png" width="75%">
+
+<img src="images/mobaxterm2.png" width="75%">
+
 2. Vérifiez en haut à droite de la fenêtre MobaXterm que l'icône **X server** est active (le transfert X11 est activé par défaut). *(Sous macOS/Linux, connectez-vous depuis un terminal avec `ssh -Y -i votre-cle.pem ubuntu@<IP_EC2>`.)*
 3. Lancez `virt-manager` en arrière-plan depuis l'instance EC2 :
 
@@ -475,12 +480,13 @@ virt-manager &
 
 4. Agrandissez la fenêtre qui s'ouvre sur votre écran Windows et **double-cliquez sur `QEMU/KVM`** pour déplier la liste des VM (`alpine1`, `alpine2`, `cirros1`). Double-cliquez sur une VM pour afficher sa console graphique et ses courbes CPU/mémoire.
     
+<img src="images/virtmanager.png" width="65%">
 
 **Question 5.** Les VM créées en ligne de commande apparaissent-elles dans `virt-manager` ? Qu'est-ce que cela montre sur le rôle de `libvirt` ?
 
 ### 10.2. QEMU sans libvirt
 
-On peut lancer QEMU directement sans passer par `libvirt`. Créez un disque de test personnel, puis démarrez QEMU sur l'ISO Alpine :
+On peut lancer QEMU directement, sans passer par `libvirt`. Créez un disque de test personnel, puis démarrez QEMU sur l'ISO Alpine :
 
 ```bash
 qemu-img create -f qcow2 ~/qemu-test.qcow2 2G
@@ -493,10 +499,62 @@ qemu-system-x86_64 -enable-kvm -m 512 \
 
 Si l'invite `boot:` s'affiche, tapez `virt`. Pour quitter QEMU : **Ctrl + A**, puis **X**.
 
-Dans un **second onglet SSH MobaXterm** sur l'instance EC2, pendant que cette VM tourne :
+> **Note : vérifier le réseau interne de QEMU**
+>
+> Le réseau par défaut de QEMU (mode *user*) n'existe qu'à l'intérieur du processus QEMU : aucune interface n'apparaît sur l'hôte avec `ip a`, contrairement à `virbr0` pour `libvirt`.
+>
+> Dans la VM Alpine, le réseau n'est pas activé au démarrage. Pour le configurer :
+
+```bash
+ip link set eth0 up
+udhcpc -i eth0
+ip a
+```
+
+> La VM obtient l'adresse **10.0.2.15**. La passerelle est **10.0.2.2** et le DNS **10.0.2.3**, tous deux fournis par QEMU.
+>
+> Pour tester l'accès à Internet, utilisez `wget` plutôt que `ping` : le `ping` ne fonctionne généralement pas dans ce mode.
+
+```bash
+wget -q -O- http://dl-cdn.alpinelinux.org/ | head
+```
+
+
+- Pendant que cette VM tourne, ouvrez un second onglet SSH MobaXterm sur l'instance EC2 et lancez :
 
 ```bash
 virsh list --all
-ps aux | grep qemu-system
+pgrep -a qemu-system
+ps -o user,pid,%cpu,%mem,args -C qemu-system-x86_64
 ```
+
+> **Observations attendues :**
+> - `virsh list --all` n'affiche **pas** la VM Alpine : `libvirt` ne la connaît pas.
+> - `pgrep` trouve pourtant un processus `qemu-system-x86_64` : la VM tourne bien.
+> - Le processus appartient à l'utilisateur **`ubuntu`**. Une VM lancée par `libvirt` tourne sous **`libvirt-qemu`**.
+
+> **Note : arrêter et supprimer la VM QEMU**
+>
+> Un `poweroff` dans la VM Alpine termine automatiquement le processus QEMU. Sans `libvirt`, il n'existe aucune définition de VM à supprimer (pas d'équivalent de `virsh undefine`) : il ne reste que le disque.
+>
+> ```bash
+> pgrep -a qemu-system      # vérifier qu'aucun processus QEMU ne tourne
+> rm ~/qemu-test.qcow2      # supprimer le disque virtuel
+> ```
+
 **Question 6.** La VM lancée avec QEMU seul apparaît-elle dans `virsh list --all` (ou dans `virt-manager`) ? Quels avantages `libvirt` apporte-t-il par rapport à QEMU seul ?
+
+Arrêtez ensuite la VM : **Ctrl + A**, puis **X** dans son onglet, ou `kill <PID>` depuis le second onglet. `virsh shutdown` ne fonctionne pas ici, puisque `libvirt` ne gère pas cette VM.
+
+#### Conclusion
+
+| | VM lancée par `libvirt` (`virsh`, `virt-manager`) | VM lancée avec QEMU seul |
+|---|---|---|
+| Visible dans `virsh list` / `virt-manager` | oui | non |
+| Utilisateur du processus | `libvirt-qemu` | l'utilisateur qui l'a lancée (`ubuntu`) |
+| Configuration | fichier XML, conservé | options en ligne de commande, perdues à l'arrêt |
+| Réseau par défaut | NAT via `virbr0` (192.168.122.0/24) | réseau interne de QEMU (10.0.2.0/24) |
+| Arrêt | `virsh shutdown` / `virsh destroy` | Ctrl + A, X ou `kill` |
+| Hyperviseur qui exécute la VM | **KVM** | **KVM** |
+
+> **À retenir :** dans les deux cas, chaque VM est un **processus QEMU** sur l'hôte, et c'est **KVM** qui exécute ses instructions sur le processeur. `libvirt` n'est pas un hyperviseur : c'est une **couche de gestion**. Il conserve la définition des VM, crée les réseaux virtuels et le stockage, lance QEMU avec un utilisateur dédié, et offre des commandes uniformes (`virsh`, `virt-manager`) pour démarrer, arrêter, lister ou démarrer automatiquement les VM.
