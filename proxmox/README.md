@@ -1,0 +1,396 @@
+# TP — Proxmox VE sur AWS EC2
+ 
+## Objectifs
+
+- Installer **Proxmox VE** sur une instance EC2 avec virtualisation imbriquée et l'administrer via son **interface web** ;
+- Configurer un réseau **NAT** et un réseau **privé** pour les invités ;
+- Créer une **machine virtuelle**  et des **conteneurs** (LXC) ;
+- **Comparer** une VM et un conteneur.
+
+## Architecture
+
+```
+AWS (Nitro, L0)
+ └── EC2 r8i.large : Debian 13 + Proxmox VE (L1)
+      ├── vnetnat  10.10.10.0/24    (NAT + DHCP → Internet)
+      ├── vmbr1    192.168.100.0/24 (réseau privé)
+      └── Invités (L2) : VM Alpine, conteneur Debian
+```
+
+> Sur EC2, on ne peut pas démarrer sur une ISO : on installe Proxmox VE **par-dessus Debian 13**, ce qui est une méthode d'installation officielle.
+
+---
+## Partie 1 — Installation de Proxmox VE 
+
+### 1.1. Lancement de l'instance
+
+| Paramètre                                      | Valeur                                        |
+| ---------------------------------------------- | --------------------------------------------- |
+| Nom                                            | `pve-lab`                                     |
+| AMI                                            | **Debian 13 (Trixie)** x86                    |
+| Type                                           | `r8i.large`                                   |
+| Paire de clés                                  | Créez une paire de clé `mykey`                |
+| Stockage                                       | 40 Gio gp3                                    |
+| Détails avancés → **Virtualisation imbriquée** | **Activer**                                   |
+| Groupe de sécurité                             | SSH (22) et **TCP 8006** depuis **0.0.0.0/0** |
+
+Connectez-vous et vérifiez la virtualisation imbriquée :
+
+```bash
+ssh -i mykey.pem admin@<IP_PUBLIQUE>
+grep -cE 'vmx|svm' /proc/cpuinfo     # doit être > 0
+```
+
+### 1.2. Préparation et dépôt Proxmox
+
+> 🔑 **Toutes les commandes de la Partie 1 s'exécutent en root.** Après chaque connexion SSH (y compris après un `reboot`), exécutez `sudo -i` : l'invite doit se terminer par `#`.
+
+```bash
+# Empêcher cloud-init de remettre le nom d'hôte AWS et de réécrire /etc/hosts
+printf 'preserve_hostname: true\nmanage_etc_hosts: false\n' > /etc/cloud/cloud.cfg.d/99-proxmox.cfg
+
+# Renommer le nœud et faire pointer son nom vers l'IP privée
+hostnamectl set-hostname pve
+IP_PRIV=$(hostname -I | awk '{print $1}')
+printf "127.0.0.1 localhost\n${IP_PRIV} pve.lab.local pve\n" > /etc/hosts
+hostname --ip-address        # vérification : doit afficher l'IP privée
+
+# Préconfigurer GRUB et postfix (évite les écrans interactifs)
+echo "grub-pc grub-pc/install_devices multiselect /dev/nvme0n1" | debconf-set-selections
+echo "postfix postfix/main_mailer_type select Local only" | debconf-set-selections
+echo "postfix postfix/mailname string pve.lab.local" | debconf-set-selections
+
+# Ajouter le dépôt Proxmox VE et sa clé
+cat > /etc/apt/sources.list.d/pve-install-repo.sources << 'EOF'
+Types: deb
+URIs: http://download.proxmox.com/debian/pve
+Suites: trixie
+Components: pve-no-subscription
+Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+EOF
+wget https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg -O /usr/share/keyrings/proxmox-archive-keyring.gpg
+
+# Mettre à jour le système (en gardant les fichiers de configuration locaux)
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS='-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold'
+apt update && apt full-upgrade $APT_OPTS
+
+# Installer le noyau Proxmox
+apt install $APT_OPTS proxmox-default-kernel
+ls /boot | grep pve          # vérification : un noyau -pve doit être présent
+reboot
+```
+
+### 1.3. Installation de Proxmox VE
+
+```bash
+ssh -i labsuser.pem admin@<IP_PUBLIQUE>
+sudo -i
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS='-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold'
+
+apt install $APT_OPTS proxmox-ve postfix open-iscsi chrony
+
+# Supprimer le noyau Debian pour que GRUB démarre forcément sur le noyau Proxmox
+apt remove -y linux-image-amd64 linux-image-cloud-amd64 'linux-image-6.12*' os-prober
+update-grub
+
+echo 'source /etc/network/interfaces.d/*' >> /etc/network/interfaces
+passwd root                  # mot de passe pour l'interface web
+reboot
+```
+
+Après le redémarrage, reconnectez-vous et vérifiez :
+
+```bash
+uname -r                     # doit se terminer par -pve
+```
+### 1.4. Accès à l'interface web
+
+Ouvrez `https://<IP_PUBLIQUE>:8006`, acceptez l'avertissement de certificat (auto-signé), puis connectez-vous :
+
+- **Utilisateur :** `root`
+- **Domaine :** Linux PAM
+- **Mot de passe :** celui défini à l'étape précédente
+
+Dans **Datacenter → Stockage → local → Éditer**, vérifiez que le contenu inclut **Image disque** et **Conteneur**.
+
+<img src="images/home.png" width="100%">
+
+
+> L'IP publique change à chaque nouvelle session AWS Academy : vérifiez-la dans la console EC2.
+
+
+---
+## Partie 2 — Préparer le réseau des machines virtuelles 
+
+
+Une machine virtuelle, comme un vrai ordinateur, a besoin d'être **branchée sur un réseau** pour obtenir une adresse IP et accéder à Internet. Avant de créer nos VM, nous devons donc leur préparer ce réseau à l'intérieur du serveur Proxmox.
+
+Le  serveur Proxmox est loué chez Amazon et ne dispose que d'**une seule adresse** reconnue par le réseau d'Amazon. Les VMs ne peuvent pas obtenir leurs propres adresses sur ce réseau : leurs messages seraient bloqués. Le serveur Proxmox va donc jouer pour elles le rôle d'une **box Internet** :
+- il crée un **réseau interne** sur lequel on branche les VM ;
+- il **distribue automatiquement** une adresse IP à chaque VM (**DHCP**), ainsi que l'adresse d'un **serveur DNS**, qui traduit les noms (comme `alpinelinux.org`) en adresses IP ;
+- il sert de **porte de sortie** vers Internet (**passerelle**) ;
+- il fait sortir les VM avec **sa propre adresse** (**NAT**), comme une box le fait pour les appareils d'une maison.
+
+<img src="images/reseau-vnetnat-nb.png" width="85%">
+
+
+- Proxmox construit ce réseau avec son module **SDN** (*Software-Defined Networking*, réseau défini par logiciel), en trois éléments imbriqués :
+
+| Élément | Nom dans le TP | Rôle |
+|---|---|---|
+| **Zone** | `natzone` | Le type de réseau. Une zone *Simple* est un réseau local à notre serveur. |
+| **VNet** | `vnetnat` | Le switch virtuel sur lequel on branchera les VM. |
+| **Sous-réseau** | `10.10.10.0/24` | La plage d'adresses du réseau, la passerelle, le NAT et le DHCP. |
+
+### 2.1. Prérequis
+
+Dans **pve → Shell** :
+
+- Vérifier que le système lit bien la configuration réseau générée par Proxmox :
+
+```bash
+tail -1 /etc/network/interfaces        # doit afficher : source /etc/network/interfaces.d/*
+```
+
+  Si cette ligne n'apparaît pas, ajoutez-la :
+
+```bash
+echo 'source /etc/network/interfaces.d/*' >> /etc/network/interfaces
+```
+
+- Installer le serveur DHCP utilisé par Proxmox pour distribuer les adresses aux VM. Proxmox lance sa propre copie de dnsmasq pour notre réseau : on désactive celle de Debian pour éviter un conflit.
+
+```bash
+apt install -y dnsmasq && systemctl disable --now dnsmasq
+```
+
+- Autoriser le serveur à faire passer les messages entre le réseau des VM et Internet (routage) :
+
+```bash
+echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-nat.conf && sysctl --system
+```
+
+### 2.2. Création du réseau
+
+Dans **Datacenter → SDN** (faites défiler le menu de gauche si besoin) :
+
+1. **Zones → Add → Simple**
+   - ID : `natzone`
+   - Cochez **Advanced** en bas de la fenêtre, puis cochez **Automatic DHCP **
+   
+<img src="images/natzone0.png" width="85%">
+
+<img src="images/natzone1.png" width="85%">
+
+2. **VNets → Create**
+   - Name : `vnetnat`
+   - Zone : `natzone`
+
+<img src="images/natzone2.png" width="85%">
+
+3. Sélectionnez `vnetnat`, puis **Subnet → Create**
+   - Subnet : `10.10.10.0/24`
+   - Gateway : `10.10.10.1`
+   - Cochez **SNAT** (c'est le NAT : les VM sortent avec l'adresse du serveur)
+   - **DHCP DNS Resolver** : `8.8.8.8` (serveur DNS transmis aux VM). Laissez **DNS Zone Prefix** vide.
+   - Onglet **DHCP Ranges** : de `10.10.10.100` à `10.10.10.200`
+
+
+<img src="images/subnet1.png" width="65%">
+
+<img src="images/subnet2.png" width="65%">
+
+4. Revenez sur **SDN** et cliquez sur **Apply** : la zone `natzone` doit passer à l'état **ok** (rafraîchissez la page si besoin).
+
+<img src="images/sdn1.png" width="85%">
+
+### 2.3. Vérification
+
+Dans **pve → Shell** :
+
+```bash
+ip -br a | grep vnetnat            # le switch virtuel avec l'adresse 10.10.10.1
+iptables -t nat -L POSTROUTING -n           # la règle de NAT créée par Proxmox
+```
+
+- **NAT (SNAT)** : quand un paquet envoyé par une VM (`10.10.10.x`) sort du serveur, son adresse d'expéditeur est remplacée par celle du serveur (`172.31.x.x`, réseau par défaut de AWS), la seule connue du réseau d'Amazon.
+- **Suivi des connexions** : le serveur mémorise chaque traduction. Quand la réponse revient, il sait à quelle VM la renvoyer.
+- **Routage** : le serveur fait passer les paquets entre le réseau des VM (`vnetnat`) et sa carte réseau (`enp39s0`), grâce à l'option `ip_forward` activée en prérequis.
+
+---
+## Partie 3 — Création des machines virtuelles
+
+1. Sur <https://alpinelinux.org/downloads/>, copiez le lien de l'ISO **Virtual — x86_64** (version standard) ;
+2. **pve → local → ISO Images  → Download from URL**, collez le lien, **Interroger l'URL**, puis **Télécharger** ;
+
+<img src="images/image.png" width="85%">
+
+3. **Créer VM** :
+
+| Paramètre | Valeur                 |
+| --------- | ---------------------- |
+| ID / Nom  | `100` / `vm1`          |
+| OS        | Alpine Virtual         |
+| Disks     | 3 Go, stockage `local` |
+| CPU       | 1 cœur                 |
+| Memory    | 512 Mo                 |
+| Network   | Pont **`vnetnat`**     |
+<img src="images/vm1.png" width="85%">
+
+4. Démarrez la VM, ouvrez la **Console**, connectez-vous en `root` (sans mot de passe) et lancez l'installation (Tapez  `setup-alpine`):
+
+<img src="images/vm2.png" width="95%">
+
+```
+setup-alpine
+  clavier : fr / fr-azerty     hostname : vm1
+  eth0 : dhcp                  mot de passe root : ********
+  fuseau : Africa/Tunis        miroir : f
+  SSH : openssh                disque : sda → sys → y
+```
+
+5. Retirez l'ISO (**Hardware → CD/DVD Drive→ Edit → Do not use any media**)
+
+<img src="images/vm4.png" width="95%">
+
+6. Redémarrez la VM, puis vérifiez :
+
+```sh
+ip a                         # adresse entre 10.10.10.100 et 10.10.10.200
+ping -c 3 alpinelinux.org    # accès à Internet par nom
+```
+
+7. Arrêtez `vm1`, clic droit → **Clone** : `vm2` (ID `101`, mode **Full clone (clone complet)**). Démarrez les deux VM, puis faites un `ping` de `vm1` vers `vm2`.
+
+---
+## Partie 4 — Réseau privé 
+
+1. **pve → System → Network → Create → Linux Bridge** :
+   - Name : `vmbr1`
+   - IPv4/CIDR : `192.168.100.1/24`
+   - **Bridge ports : laisser vide**
+
+   Cliquez sur **Apply Configuration**.
+
+2. Pour `vm1` et `vm2` : **Hardware → Add → Network Device**, Bridge `vmbr1`.
+
+3. Dans chaque VM, ajoutez la configuration de la seconde carte réseau (`eth1`) à la fin du fichier `/etc/network/interfaces`, avec l'éditeur **vi**.
+
+#### Utiliser vi en bref
+
+vi a **deux modes** :
+- le **mode commande** (à l'ouverture) : les touches servent à se déplacer et à donner des ordres ;
+- le **mode insertion** : ce que vous tapez s'écrit dans le fichier.
+
+| Touche | Action |
+|---|---|
+| **G** | aller à la dernière ligne du fichier |
+| **o** | ouvrir une nouvelle ligne sous le curseur et passer en insertion |
+| **Échap** | revenir au mode commande |
+| `:wq` puis **Entrée** | enregistrer et quitter |
+| `:q!` puis **Entrée** | quitter **sans** enregistrer (en cas d'erreur) |
+
+> En cas de doute sur le mode, appuyez sur **Échap** : vous revenez toujours au mode commande.
+
+#### Modifier le fichier
+
+```sh
+vi /etc/network/interfaces
+```
+
+1. Appuyez sur **G** pour aller à la fin du fichier ;
+2. Appuyez sur **o** pour ouvrir une nouvelle ligne ;
+3. Tapez les lignes suivantes :
+
+```
+auto eth1
+iface eth1 inet static
+    address 192.168.100.11/24
+```
+
+> Dans `vm2`, utilisez l'adresse `192.168.100.12/24`.
+
+4. Appuyez sur **Échap**, puis tapez `:wq` et **Entrée**.
+
+Vérifiez le contenu du fichier :
+
+```sh
+cat /etc/network/interfaces
+```
+
+4. Appliquez la configuration et testez :
+
+```sh
+rc-service networking restart
+ip a                              # eth1 doit avoir l'adresse 192.168.100.11
+ping -c 3 192.168.100.12          # depuis vm1, vers vm2
+```
+
+> **Question 1.** Quelle est la différence entre `vnetnat` et `vmbr1` ? Les VM peuvent-elles accéder à Internet par `vmbr1` ? Pourquoi ?
+
+---
+## Partie 5 — Conteneurs 
+
+1. **pve → local (pve) → CT Templates → Templates** : sélectionnez **debian-13-standard**, puis **Download** ;
+2. Cliquez sur **Create CT** (en haut à droite) :
+
+| Onglet | Paramètre | Valeur |
+|---|---|---|
+| General | CT ID / Hostname | `200` / `ct-web` |
+| General | Password | à votre choix |
+| Template | Template | debian-13-standard |
+| Disks | Disk size (GiB) | `2` |
+| CPU | Cores | `1` |
+| Memory | Memory / Swap (MiB) | `512` / `512` |
+| Network | Bridge / IPv4 | **`vnetnat`** / **DHCP** |
+
+3. Sélectionnez `ct-web`, cliquez sur **Start**, puis ouvrez la **Console** (`root`) :
+
+```bash
+ip a                              # notez l'adresse IP du conteneur
+apt update && apt install -y apache2
+```
+
+4. Rendez Apache accessible depuis votre navigateur. Dans **pve → Shell** :
+
+>  Ces commandes s'exécutent **sur le nœud Proxmox**, en root : l'invite doit être `root@pve:~#`.
+
+```bash
+IFACE=$(ip route show default | awk '{print $5}')    # interface principale (ex. enp39s0)
+iptables -t nat -A PREROUTING -i $IFACE -p tcp --dport 8080 \
+         -j DNAT --to-destination <IP_ct-web>:80
+```
+
+5. Ajoutez au groupe de sécurité une règle **TCP 8080 depuis 0.0.0.0/0**, puis ouvrez `http://<IP_PUBLIQUE>:8080`.
+
+> **Question 2.** Décrivez le chemin d'une requête HTTP depuis votre navigateur jusqu'au serveur Apache du conteneur.
+
+---
+
+## Partie 6 — VM ou conteneur ? 
+
+Complétez le tableau :
+
+| | `vm1` | `ct-web` |
+|---|---|---|
+| Temps de démarrage | | |
+| `uname -r` dans l'invité | | |
+| Mémoire utilisée (onglet **Résumé**) | | |
+
+Dans le Shell du nœud :
+
+```bash
+uname -r
+ps aux | grep apache2
+```
+
+> **Question 3.** Comparez les noyaux affichés. Pourquoi les processus Apache du conteneur sont-ils visibles depuis le nœud ?
+>
+> **Question 4.** Quels mécanismes du noyau Linux isolent un conteneur LXC ?
+>
+> **Question 5.** Donnez un cas d'usage adapté à une VM et un cas d'usage adapté à un conteneur.
+
+---
+ 
