@@ -486,6 +486,43 @@ virt-manager &
 
 ### 10.2. QEMU sans libvirt
 
+> [!WARNING]
+> #### Nettoyage avant la partie « KVM sans libvirt »
+>
+> Pour éviter toute confusion, **supprimez les VM `alpine1` et `alpine2` ainsi que le snapshot d'`alpine1`**.
+> Seule l'image **CirrOS** doit rester : c'est elle que nous utiliserons avec `qemu-system-x86_64`.
+
+##### 1. Supprimer le snapshot d'alpine1
+
+```bash
+virsh snapshot-delete alpine1 --snapshotname <nom_du_snapshot>
+virsh snapshot-list alpine1           # la liste doit être vide
+```
+
+##### 2. Arrêter et supprimer les VM
+
+```bash
+virsh destroy alpine1      # arrêt forcé (ignorer l'erreur si déjà arrêtée)
+virsh destroy alpine2
+virsh undefine alpine1
+virsh undefine alpine2
+```
+
+> `undefine` supprime la **définition** de la VM, mais **pas son disque**.
+
+##### 3. Supprimer les disques des VM
+
+Utilisez les chemins relevés à l'étape 1. Par exemple :
+
+```bash
+sudo rm /var/lib/libvirt/images/alpine1.qcow2
+sudo rm /var/lib/libvirt/images/alpine2.qcow2
+```
+
+> Ne supprimez **ni l'image CirrOS**, ni d'autres fichiers que ceux relevés à l'étape 1.
+
+##### 4. Créer une nouvelle VM avec QEMU
+
 On peut lancer QEMU directement, sans passer par `libvirt`. Créez un disque de test personnel, puis démarrez QEMU sur l'ISO Alpine :
 
 ```bash
