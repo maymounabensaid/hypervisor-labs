@@ -209,7 +209,7 @@ Le  serveur Proxmox est loué chez Amazon et ne dispose que d'**une seule adress
 - il sert de **porte de sortie** vers Internet (**passerelle**) ;
 - il fait sortir les VM avec **sa propre adresse** (**NAT**), comme une box le fait pour les appareils d'une maison.
 
-<img src="images/reseau-vnetnat-nb.png" width="85%">
+<img src="images/reseau-vnetnat-nb.png" width="70%">
 
 
 - Proxmox construit ce réseau avec son module **SDN** (*Software-Defined Networking*, réseau défini par logiciel), en trois éléments imbriqués :
@@ -256,15 +256,15 @@ Dans **Datacenter → SDN** (faites défiler le menu de gauche si besoin) :
    - ID : `natzone`
    - Cochez **Advanced** en bas de la fenêtre, puis cochez **Automatic DHCP **
    
-<img src="images/natzone0.png" width="85%">
+<img src="images/natzone0.png" width="70%">
 
-<img src="images/natzone1.png" width="85%">
+<img src="images/natzone1.png" width="70%">
 
 2. **VNets → Create**
    - Name : `vnetnat`
    - Zone : `natzone`
 
-<img src="images/natzone2.png" width="85%">
+<img src="images/natzone2.png" width="70%">
 
 3. Sélectionnez `vnetnat`, puis **Subnet → Create**
    - Subnet : `10.10.10.0/24`
@@ -274,9 +274,9 @@ Dans **Datacenter → SDN** (faites défiler le menu de gauche si besoin) :
    - Onglet **DHCP Ranges** : de `10.10.10.100` à `10.10.10.200`
 
 
-<img src="images/subnet1.png" width="65%">
+<img src="images/subnet1.png" width="50%">
 
-<img src="images/subnet2.png" width="65%">
+<img src="images/subnet2.png" width="50%">
 
 4. Revenez sur **SDN** et cliquez sur **Apply** : la zone `natzone` doit passer à l'état **ok** (rafraîchissez la page si besoin).
 
@@ -440,6 +440,8 @@ iptables -t nat -A PREROUTING -i $IFACE -p tcp --dport 8080 \
 ```
 
 5. Ajoutez au groupe de sécurité une règle **TCP 8080 depuis 0.0.0.0/0**, puis ouvrez `http://<IP_PUBLIQUE>:8080`.
+
+<img src="images/apache.png" width="70%">
 
 > **Question 2.** Décrivez le chemin d'une requête HTTP depuis votre navigateur jusqu'au serveur Apache du conteneur.
 
