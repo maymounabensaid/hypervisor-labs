@@ -429,9 +429,19 @@ ip a                              # notez l'adresse IP du conteneur
 apt update && apt install -y apache2
 ```
 
-4. Rendez Apache accessible depuis votre navigateur. Dans **pve → Shell** :
+4. Rendez Apache accessible depuis votre navigateur.
 
->  Ces commandes s'exécutent **sur le nœud Proxmox**, en root : l'invite doit être `root@pve:~#`.
+Le conteneur se trouve sur le réseau interne `vnetnat` : il n'est pas joignable directement depuis l'extérieur. On crée donc sur le serveur Proxmox une **redirection de port** (**DNAT**) : tout ce qui arrive sur le **port 8080** du serveur est renvoyé vers le **port 80** (le port web) du conteneur.
+
+> Ces commandes s'exécutent **sur le nœud Proxmox** (**pve → Shell**), en root : l'invite doit être `root@pve:~#`.
+
+- Vérifiez d'abord que le serveur joint bien Apache dans le conteneur (remplacez `<IP_ct-web>` par l'adresse notée à l'étape 3, **sans masque**, par exemple `10.10.10.102`) :
+
+```bash
+curl -s http://<IP_ct-web> | head -5      # doit afficher le début de la page Apache
+```
+
+- Créez la règle de redirection  :
 
 ```bash
 IFACE=$(ip route show default | awk '{print $5}')    # interface principale (ex. enp39s0)
@@ -439,13 +449,36 @@ iptables -t nat -A PREROUTING -i $IFACE -p tcp --dport 8080 \
          -j DNAT --to-destination <IP_ct-web>:80
 ```
 
+- Vérifiez que la règle est en place :
+
+```bash
+iptables -t nat -L PREROUTING -n --line-numbers
+```
+
+```
+num  target  prot opt source      destination
+1    DNAT    tcp  --  0.0.0.0/0   0.0.0.0/0    tcp dpt:8080 to:10.10.10.102:80
+```
+
+- **DNAT** (*Destination NAT*) : quand un paquet arrive sur le serveur (`PREROUTING`, c'est-à-dire **dès son arrivée**, avant que le serveur décide où l'envoyer) sur le port `8080`, son **adresse de destination** est remplacée par celle du conteneur (`10.10.10.102:80`). Le serveur le transmet ensuite au conteneur par le réseau `vnetnat`.
+- **Suivi des connexions** : comme pour le SNAT, le serveur mémorise la traduction. La réponse d'Apache repart vers le navigateur avec l'adresse du serveur.
+
+> En cas d'erreur, supprimez une règle par son numéro : `iptables -t nat -D PREROUTING 1`.
+>
+> Cette règle n'est pas conservée au redémarrage du serveur : il faudra la recréer si besoin.
+
 5. Ajoutez au groupe de sécurité une règle **TCP 8080 depuis 0.0.0.0/0**, puis ouvrez `http://<IP_PUBLIQUE>:8080`.
 
 <img src="images/apache.png" width="70%">
 
 > **Question 2.** Décrivez le chemin d'une requête HTTP depuis votre navigateur jusqu'au serveur Apache du conteneur.
 
----
+#### À retenir : SNAT et DNAT
+
+Les deux mécanismes modifient une adresse des paquets qui traversent le serveur Proxmox, mais dans des sens opposés :
+
+- **SNAT** (Partie 2) : pour le trafic qui **sort** des VM vers Internet. On remplace l'adresse de l'**expéditeur** (la VM) par celle du serveur. Il permet aux VM d'**accéder** à Internet.
+- **DNAT** (Partie 5) : pour le trafic qui **entre** depuis Internet vers une VM ou un conteneur. On remplace l'adresse du **destinataire** (le serveur) par celle du conteneur. Il permet de **rendre un service accessible** depuis l'extérieur.
 
 ## Partie 6 — VM ou conteneur ? 
 
