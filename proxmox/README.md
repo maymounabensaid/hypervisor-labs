@@ -20,47 +20,80 @@ AWS (Nitro, L0)
 > Sur EC2, on ne peut pas démarrer sur une ISO : on installe Proxmox VE **par-dessus Debian 13**, ce qui est une méthode d'installation officielle.
 
 ---
-## Partie 1 — Installation de Proxmox VE 
+## Partie 1 — Installation de Proxmox VE
 
 ### 1.1. Lancement de l'instance
 
-| Paramètre                                      | Valeur                                        |
-| ---------------------------------------------- | --------------------------------------------- |
-| Nom                                            | `pve-lab`                                     |
-| AMI                                            | **Debian 13 (Trixie)** x86                    |
-| Type                                           | `r8i.large`                                   |
-| Paire de clés                                  | Créez une paire de clé `mykey`                |
-| Stockage                                       | 40 Gio gp3                                    |
-| Détails avancés → **Virtualisation imbriquée** | **Activer**                                   |
-| Groupe de sécurité                             | SSH (22) et **TCP 8006** depuis **0.0.0.0/0** |
+| Paramètre | Valeur |
+|---|---|
+| Nom | `pve-lab` |
+| AMI | **Quick Start → Debian → Debian 13 (HVM), SSD Volume Type**, architecture **64-bit (x86)** |
+| Type | `r8i.large` |
+| Paire de clés | Créez une paire de clés `mykey` (format `.pem`) |
+| Stockage | 40 Gio gp3 |
+| Détails avancés → **Virtualisation imbriquée** | **Activer** |
+| Groupe de sécurité | SSH (22) et **TCP 8006** depuis **0.0.0.0/0** |
 
-Connectez-vous et vérifiez la virtualisation imbriquée :
+### 1.2. Connexion et vérification de la virtualisation imbriquée
+
+Connectez-vous au serveur, puis passez en root :
 
 ```bash
 ssh -i mykey.pem admin@<IP_PUBLIQUE>
-grep -cE 'vmx|svm' /proc/cpuinfo     # doit être > 0
+sudo -i
 ```
 
-### 1.2. Préparation et dépôt Proxmox
+> **Toutes les commandes de la Partie 1 s'exécutent en root.** Après chaque connexion SSH (y compris après un `reboot`), exécutez `sudo -i` : l'invite doit se terminer par `#`.
 
-> 🔑 **Toutes les commandes de la Partie 1 s'exécutent en root.** Après chaque connexion SSH (y compris après un `reboot`), exécutez `sudo -i` : l'invite doit se terminer par `#`.
+Vérifiez que le processeur expose bien la virtualisation matérielle :
 
 ```bash
-# Empêcher cloud-init de remettre le nom d'hôte AWS et de réécrire /etc/hosts
-printf 'preserve_hostname: true\nmanage_etc_hosts: false\n' > /etc/cloud/cloud.cfg.d/99-proxmox.cfg
+grep -cE 'vmx|svm' /proc/cpuinfo     # doit afficher un nombre > 0
+```
 
-# Renommer le nœud et faire pointer son nom vers l'IP privée
+### 1.3. Nom du serveur
+
+- Empêchez cloud-init (l'outil qui configure l'instance au démarrage) de remettre le nom d'hôte AWS et de réécrire `/etc/hosts` à chaque redémarrage :
+
+```bash
+printf 'preserve_hostname: true\nmanage_etc_hosts: false\n' > /etc/cloud/cloud.cfg.d/99-proxmox.cfg
+```
+
+- Renommez le serveur `pve` :
+
+```bash
 hostnamectl set-hostname pve
+```
+
+- Faites correspondre ce nom à l'adresse privée du serveur (Proxmox exige que son nom pointe vers une adresse réelle, pas vers `127.0.0.1`) :
+
+```bash
 IP_PRIV=$(hostname -I | awk '{print $1}')
 printf "127.0.0.1 localhost\n${IP_PRIV} pve.lab.local pve\n" > /etc/hosts
-hostname --ip-address        # vérification : doit afficher l'IP privée
+hostname --ip-address        # doit afficher l'adresse privée (172.31.x.x)
+```
 
-# Préconfigurer GRUB et postfix (évite les écrans interactifs)
+### 1.4. Préconfiguration de l'installation
+
+- Repérez le disque principal du serveur (en général `nvme0n1`) :
+
+```bash
+lsblk
+```
+
+- Indiquez à l'avance les réponses aux questions posées pendant l'installation (disque de démarrage GRUB et configuration du mail) pour éviter les écrans interactifs :
+
+```bash
 echo "grub-pc grub-pc/install_devices multiselect /dev/nvme0n1" | debconf-set-selections
 echo "postfix postfix/main_mailer_type select Local only" | debconf-set-selections
 echo "postfix postfix/mailname string pve.lab.local" | debconf-set-selections
+```
 
-# Ajouter le dépôt Proxmox VE et sa clé
+### 1.5. Ajout du dépôt Proxmox VE
+
+- Indiquez à `apt` où télécharger les paquets Proxmox :
+
+```bash
 cat > /etc/apt/sources.list.d/pve-install-repo.sources << 'EOF'
 Types: deb
 URIs: http://download.proxmox.com/debian/pve
@@ -68,58 +101,101 @@ Suites: trixie
 Components: pve-no-subscription
 Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
 EOF
-wget https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg -O /usr/share/keyrings/proxmox-archive-keyring.gpg
+```
 
-# Mettre à jour le système (en gardant les fichiers de configuration locaux)
+- Téléchargez la clé qui garantit l'authenticité des paquets :
+
+```bash
+wget https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg -O /usr/share/keyrings/proxmox-archive-keyring.gpg
+```
+
+### 1.6. Mise à jour du système
+
+- Mettez à jour Debian en mode non interactif, en conservant les fichiers de configuration existants :
+
+```bash
 export DEBIAN_FRONTEND=noninteractive
 APT_OPTS='-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold'
 apt update && apt full-upgrade $APT_OPTS
+```
 
-# Installer le noyau Proxmox
+### 1.7. Installation du noyau Proxmox
+
+- Installez le noyau Linux fourni par Proxmox, puis redémarrez dessus :
+
+```bash
 apt install $APT_OPTS proxmox-default-kernel
-ls /boot | grep pve          # vérification : un noyau -pve doit être présent
+ls /boot | grep pve          # un noyau -pve doit être présent
 reboot
 ```
 
-### 1.3. Installation de Proxmox VE
+### 1.8. Installation de Proxmox VE
+
+- Reconnectez-vous, passez en root et vérifiez le noyau :
 
 ```bash
-ssh -i labsuser.pem admin@<IP_PUBLIQUE>
+ssh -i mykey.pem admin@<IP_PUBLIQUE>
 sudo -i
-export DEBIAN_FRONTEND=noninteractive
-APT_OPTS='-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold'
-
-apt install $APT_OPTS proxmox-ve postfix open-iscsi chrony
-
-# Supprimer le noyau Debian pour que GRUB démarre forcément sur le noyau Proxmox
-apt remove -y linux-image-amd64 linux-image-cloud-amd64 'linux-image-6.12*' os-prober
-update-grub
-
-echo 'source /etc/network/interfaces.d/*' >> /etc/network/interfaces
-passwd root                  # mot de passe pour l'interface web
-reboot
-```
-
-Après le redémarrage, reconnectez-vous et vérifiez :
-
-```bash
 uname -r                     # doit se terminer par -pve
 ```
-### 1.4. Accès à l'interface web
 
-Ouvrez `https://<IP_PUBLIQUE>:8006`, acceptez l'avertissement de certificat (auto-signé), puis connectez-vous :
+- Installez les paquets de Proxmox VE (les variables sont redéfinies car elles sont perdues au redémarrage) :
 
-- **Utilisateur :** `root`
-- **Domaine :** Linux PAM
-- **Mot de passe :** celui défini à l'étape précédente
+```bash
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS='-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold'
+apt install $APT_OPTS proxmox-ve postfix open-iscsi chrony
+```
 
-Dans **Datacenter → Stockage → local → Éditer**, vérifiez que le contenu inclut **Image disque** et **Conteneur**.
+### 1.9. Suppression du noyau Debian
+
+- Listez les noyaux installés :
+
+```bash
+dpkg -l 'linux-image*' | grep ^ii
+```
+
+- Supprimez le noyau Debian pour que le serveur démarre forcément sur le noyau Proxmox :
+
+```bash
+apt remove -y linux-image-amd64 linux-image-cloud-amd64 'linux-image-6.12*' os-prober
+update-grub
+```
+
+### 1.10. Préparation du réseau
+
+- Permettez au système de lire la configuration réseau que Proxmox générera dans la Partie 2 :
+
+```bash
+echo 'source /etc/network/interfaces.d/*' >> /etc/network/interfaces
+tail -1 /etc/network/interfaces   # doit afficher la ligne ajoutée
+```
+
+> Ne modifiez pas la configuration de la carte réseau principale (`enp39s0`, visible avec `ip -br a`) : elle reste gérée par cloud-init.
+
+### 1.11. Mot de passe root et redémarrage
+
+- Définissez le mot de passe qui servira à se connecter à l'interface web, puis redémarrez :
+
+```bash
+passwd root
+reboot
+```
+
+### 1.12. Accès à l'interface web
+
+- Ouvrez `https://<IP_PUBLIQUE>:8006`, acceptez l'avertissement de certificat (auto-signé), puis connectez-vous :
+
+     - **User name :** `root`
+     - **Realm :** Linux PAM standard authentication
+    - **Password :** celui défini à l'étape 1.11
+    - **Language :** English
+
+- Dans **Datacenter → Storage → local → Edit**, vérifiez que le champ **Content** inclut **Disk image** et **Container**.
 
 <img src="images/home.png" width="100%">
 
-
 > L'IP publique change à chaque nouvelle session AWS Academy : vérifiez-la dans la console EC2.
-
 
 ---
 ## Partie 2 — Préparer le réseau des machines virtuelles 
